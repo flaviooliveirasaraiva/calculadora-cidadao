@@ -1,0 +1,744 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Correção e Comparação de Valores</title>
+    
+    <!-- 1. Estilos -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    
+    <!-- 2. Monitor de Erros -->
+    <script>
+        window.onerror = function(msg, url, line, col, error) {
+            const errorBox = document.getElementById('error-display');
+            if (errorBox) {
+                errorBox.style.display = 'block';
+                errorBox.innerHTML += `<div><strong>Erro:</strong> ${msg}</div>`;
+            }
+            return false;
+        };
+    </script>
+
+    <!-- 3. Bibliotecas -->
+    <script crossorigin src="https://unpkg.com/react@18.2.0/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18.2.0/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/prop-types/prop-types.min.js"></script>
+    <script src="https://unpkg.com/recharts@2.12.7/umd/Recharts.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+    <style>
+        body { font-family: 'Inter', sans-serif; background-color: #f9fafb; }
+        
+        @keyframes fadeIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+        .animate-fade-in { animation: fadeIn 0.6s ease-out forwards; }
+        .animate-fade-in-up { animation: fadeIn 0.8s ease-out forwards; }
+        
+        @keyframes shake { 
+            10%, 90% { transform: translate3d(-1px, 0, 0); } 
+            20%, 80% { transform: translate3d(2px, 0, 0); } 
+            30%, 50%, 70% { transform: translate3d(-4px, 0, 0); } 
+            40%, 60% { transform: translate3d(4px, 0, 0); } 
+        }
+        .animate-shake { animation: shake 0.5s cubic-bezier(.36,.07,.19,.97) both; }
+
+        .hide-scrollbar::-webkit-scrollbar { display: none; }
+        .hide-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+        
+        #error-display { display: none; }
+        
+        .date-trigger::-webkit-calendar-picker-indicator {
+            position: absolute; top: 0; left: 0; right: 0; bottom: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer;
+        }
+    </style>
+</head>
+<body>
+    
+    <div id="loading-screen" class="fixed inset-0 bg-gray-50 flex flex-col items-center justify-center z-50">
+        <div class="animate-spin rounded-full h-12 w-12 border-b-4 border-indigo-600 mb-4"></div>
+        <p class="text-gray-500 font-medium">Carregando aplicação...</p>
+    </div>
+
+    <div id="root"></div>
+
+    <div id="error-display" class="fixed bottom-0 left-0 right-0 bg-red-50 border-t-4 border-red-500 text-red-800 p-4 max-h-64 overflow-auto z-50 font-mono text-xs shadow-lg">
+        <h3 class="font-bold mb-2">Registro de Erros</h3>
+    </div>
+
+    <script type="text/babel">
+        setTimeout(() => {
+            const loader = document.getElementById('loading-screen');
+            if(loader) loader.style.display = 'none';
+        }, 1000);
+
+        const { useState, useEffect } = React;
+
+        // --- CONSTANTES ---
+        const IndexType = { IPCA: 'IPCA', INPC: 'INPC', IGPM: 'IGPM', CDI: 'CDI', TR: 'TR', SELIC: 'SELIC', COMPARISON: 'COMPARISON' };
+        const CalculationMethod = { PRO_RATA: 'PRO_RATA', MONTHLY: 'MONTHLY' };
+
+        const SERIES = {
+            [IndexType.CDI]: 12,
+            [IndexType.IPCA]: 433,
+            [IndexType.INPC]: 188,
+            [IndexType.IGPM]: 189,
+            [IndexType.TR]: 7811, // TR Diária
+            [IndexType.SELIC]: 11,
+            'SELIC_MONTHLY': 4390,
+        };
+
+        const INDEX_START_DATES = {
+            [IndexType.IPCA]: '1980-01-01',
+            [IndexType.INPC]: '1979-04-01',
+            [IndexType.IGPM]: '1989-06-01',
+            [IndexType.CDI]: '1986-03-06',
+            [IndexType.TR]: '1991-02-01',
+            [IndexType.SELIC]: '1986-06-04',
+            [IndexType.COMPARISON]: '2000-01-01',
+        };
+
+        const CURRENCY_EVENTS = [
+            { date: '1989-01-16', factor: 1000 }, 
+            { date: '1993-08-01', factor: 1000 },
+            { date: '1994-07-01', factor: 2750 }
+        ];
+
+        // --- HELPERS ---
+        const parseBCBValue = (val) => {
+            if (!val) return 0;
+            if (typeof val === 'string' && val.includes(',')) return parseFloat(val.replace(/\./g, '').replace(',', '.'));
+            return parseFloat(val);
+        };
+
+        const toUTC = (dateStr) => {
+            if (!dateStr) return new Date();
+            if (dateStr.includes('/')) { const [d, m, y] = dateStr.split('/').map(Number); return new Date(Date.UTC(y, m - 1, d)); }
+            const [y, m, d] = dateStr.split('-').map(Number);
+            return new Date(Date.UTC(y, m - 1, d));
+        };
+
+        const formatDateBCB = (date) => {
+            const d = date.getUTCDate().toString().padStart(2, '0');
+            const m = (date.getUTCMonth() + 1).toString().padStart(2, '0');
+            const y = date.getUTCFullYear();
+            return `${d}/${m}/${y}`;
+        };
+
+        const getDaysInMonth = (year, month) => new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+        const isSameDate = (d1, d2) => d1.getUTCFullYear() === d2.getUTCFullYear() && d1.getUTCMonth() === d2.getUTCMonth() && d1.getUTCDate() === d2.getUTCDate();
+
+        // --- API ---
+        const fetchSeries = async (code, startDate, endDate) => {
+            const startStr = formatDateBCB(startDate);
+            const endStr = formatDateBCB(endDate);
+            const url = `https://api.bcb.gov.br/dados/serie/bcdata.sgs.${code}/dados?formato=json&dataInicial=${startStr}&dataFinal=${endStr}`;
+            try {
+                const res = await fetch(url, { headers: { 'Accept': 'application/json' } });
+                if (!res.ok) throw new Error(`Status ${res.status}`);
+                return await res.json();
+            } catch (err) {
+                const proxyUrl = `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`;
+                const resProxy = await fetch(proxyUrl);
+                if (!resProxy.ok) throw new Error('Falha de conexão com BCB.');
+                return await resProxy.json();
+            }
+        };
+
+        // --- CÁLCULO COMPARATIVO (MÉDIA 12 MESES + ENTRADA) ---
+        const calculatePurchaseComparison = async (purchaseDateStr, cashValueInput, discountPercent, installmentTotal, installmentsCount) => {
+            const purchaseDate = toUTC(purchaseDateStr);
+            
+            let cashValue = 0;
+            if (cashValueInput && cashValueInput > 0) {
+                cashValue = cashValueInput;
+            } else if (discountPercent && discountPercent > 0) {
+                cashValue = installmentTotal * (1 - discountPercent / 100);
+            } else {
+                cashValue = installmentTotal;
+            }
+
+            const fetchEnd = new Date(purchaseDate);
+            const fetchStart = new Date(purchaseDate);
+            fetchStart.setMonth(fetchStart.getMonth() - 13); 
+
+            const ipcaData = await fetchSeries(SERIES[IndexType.IPCA], fetchStart, fetchEnd);
+            const selicData = await fetchSeries(SERIES['SELIC_MONTHLY'], fetchStart, fetchEnd);
+
+            const getAverage12Months = (dataArr) => {
+                if (!dataArr || dataArr.length === 0) return 0.5;
+                let sum = 0;
+                let count = 0;
+                for (let i = dataArr.length - 1; i >= 0; i--) {
+                    const val = parseBCBValue(dataArr[i].valor);
+                    if (!isNaN(val)) {
+                        sum += val;
+                        count++;
+                        if (count === 12) break;
+                    }
+                }
+                if (count === 0) return 0.5;
+                return sum / 12;
+            };
+
+            const avgIpcaRate = getAverage12Months(ipcaData);
+            const avgSelicRate = getAverage12Months(selicData);
+
+            const installmentValue = installmentTotal / installmentsCount;
+            let pvIpca = 0;
+            let pvSelic = 0;
+
+            for (let t = 0; t < installmentsCount; t++) {
+                pvIpca += installmentValue / Math.pow(1 + avgIpcaRate / 100, t);
+                pvSelic += installmentValue / Math.pow(1 + avgSelicRate / 100, t);
+            }
+
+            const options = [
+                { label: "Pagamento à Vista", value: cashValue },
+                { label: "Parcelado (Investido no IPCA)", value: pvIpca },
+                { label: "Parcelado (Investido na Selic)", value: pvSelic }
+            ];
+            
+            options.sort((a, b) => a.value - b.value);
+            const bestOption = options[0];
+
+            return {
+                initialValue: installmentTotal,
+                finalValue: cashValue,
+                correctionAmount: 0,
+                percentageIncrease: 0,
+                startDate: purchaseDate,
+                endDate: purchaseDate,
+                startDateStr: purchaseDateStr,
+                endDateStr: purchaseDateStr,
+                indexUsed: IndexType.COMPARISON,
+                history: [],
+                comparisonResult: {
+                    cashValue,
+                    installmentTotal,
+                    installmentsCount,
+                    installmentValue,
+                    lastIpcaRate: avgIpcaRate,
+                    lastSelicRate: avgSelicRate,
+                    pvIpca,
+                    pvSelic,
+                    bestOption: bestOption.label,
+                    bestValue: bestOption.value
+                }
+            };
+        };
+
+        // --- CÁLCULO PADRÃO ---
+        const calculateCorrection = async (initialValue, startDateStr, endDateStr, indexType, method, includeEndMonth, maturityDateStr = null) => {
+            const start = toUTC(startDateStr);
+            const end = toUTC(endDateStr);
+            if (start >= end) throw new Error("Data final deve ser maior que data inicial.");
+
+            const history = [];
+            let currentValue = initialValue;
+            
+            history.push({ date: startDateStr, value: currentValue, rate: 0 });
+
+            // Índices Diários: CDI e SELIC
+            if (indexType === IndexType.CDI || indexType === IndexType.SELIC) {
+                const fetchStart = new Date(start); 
+                fetchStart.setDate(fetchStart.getDate() - 10);
+                
+                // Para TR, garantimos buscar dados até DEPOIS da data final para garantir o fechamento
+                const fetchEnd = new Date(end);
+                fetchEnd.setDate(fetchEnd.getDate() + 5);
+
+                const data = await fetchSeries(SERIES[indexType], fetchStart, fetchEnd);
+                
+                if (!Array.isArray(data)) throw new Error("Erro BCB.");
+                data.sort((a, b) => { const da = a.data.split('/').reverse().join('-'); const db = b.data.split('/').reverse().join('-'); return new Date(da) - new Date(db); });
+
+                for (const item of data) {
+                    const itemDate = toUTC(item.data.split('/').reverse().join('-')); 
+                    
+                    // LÓGICA DE CORREÇÃO:
+                    // TR/CDI/SELIC: Acumulam diariamente.
+                    // Ajuste: Inclusão do dia final se for TR (tentativa de bater com BC)
+                    // Padrão: itemDate >= start && itemDate < end
+                    
+                    let shouldApply = false;
+                    if (indexType === IndexType.TR) {
+                         // TR tentativa inclusiva
+                         shouldApply = itemDate >= start && itemDate <= end;
+                    } else {
+                         shouldApply = itemDate >= start && itemDate < end;
+                    }
+
+                    if (shouldApply) {
+                        for (const evt of CURRENCY_EVENTS) { if (isSameDate(itemDate, toUTC(evt.date))) currentValue = currentValue / evt.factor; }
+                        
+                        let dailyRate = parseBCBValue(item.valor);
+                        // Se não tem taxa, assume 0 (fator 1)
+                        if (isNaN(dailyRate)) dailyRate = 0;
+                        
+                        let factor = 1 + (dailyRate / 100);
+                        
+                        // Arredondamento padrão BCB
+                        factor = Math.trunc(factor * 100000000) / 100000000;
+                        
+                        currentValue = currentValue * factor;
+                        
+                        const dateStr = itemDate.toISOString().split('T')[0];
+                        if (dateStr !== startDateStr) {
+                            history.push({ date: dateStr, value: currentValue, rate: dailyRate });
+                        }
+                    }
+                }
+            } else if (indexType === IndexType.TR) {
+                // TR: Usar Calculadora do Cidadão do BCB via API local
+                try {
+                    const apiUrl = '/calcular';
+                    
+                    // startDateStr e endDateStr já estão em formato YYYY-MM-DD
+                    // Converter para DD/MM/YYYY
+                    const formatToBR = (isoDate) => {
+                        const [y, m, d] = isoDate.split('-');
+                        return `${d}/${m}/${y}`;
+                    };
+                    
+                    const response = await fetch(apiUrl, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            indice: 'TR',
+                            data_inicial: formatToBR(startDateStr),
+                            data_final: formatToBR(maturityDateStr || endDateStr),
+                            valor: initialValue
+                        })
+                    });
+                    
+                    if (!response.ok) {
+                        const errorText = await response.text();
+                        throw new Error(`Erro na API de TR: ${errorText}`);
+                    }
+                    
+                    const trResult = await response.json();
+                    
+                    if (!trResult.sucesso) {
+                        throw new Error(trResult.mensagem || 'Erro ao calcular TR');
+                    }
+                    
+                    currentValue = trResult.valor_corrigido;
+                    
+                    // Adicionar ponto final no histórico
+                    history.push({ 
+                        date: endDateStr, 
+                        value: currentValue, 
+                        rate: trResult.percentual
+                    });
+                } catch (err) {
+                    if (err.message.includes('Failed to fetch') || err.message.includes('NetworkError')) {
+                        throw new Error('Não foi possível conectar à API de TR. Inicie o servidor Python: python api_tr.py');
+                    }
+                    throw err;
+                }
+            } else {
+                // Índices Mensais
+                const bufferStart = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() - 1, 1));
+                const data = await fetchSeries(SERIES[indexType], bufferStart, end);
+                const rateMap = new Map();
+                if(Array.isArray(data)) {
+                    data.forEach(d => { const parts = d.data.split('/'); const date = toUTC(`${parts[2]}-${parts[1]}-${parts[0]}`); rateMap.set(`${date.getUTCFullYear()}-${date.getUTCMonth()}`, parseBCBValue(d.valor)); });
+                }
+
+                let cursor = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), 1));
+                let safety = 0;
+                while (cursor <= end && safety < 1200) {
+                    safety++;
+                    const year = cursor.getUTCFullYear();
+                    const month = cursor.getUTCMonth();
+                    if (year === 1989 && month === 1) currentValue /= 1000;
+                    if (year === 1993 && month === 7) currentValue /= 1000;
+                    if (year === 1994 && month === 6) currentValue /= 2750;
+
+                    const rate = rateMap.get(`${year}-${month}`);
+                    if (rate !== undefined && !isNaN(rate)) {
+                        const mStart = new Date(Date.UTC(year, month, 1));
+                        const mNext = new Date(Date.UTC(year, month + 1, 1));
+                        const effStart = start > mStart ? start : mStart;
+                        const effEnd = end < mNext ? end : mNext; 
+                        
+                        if (effEnd > effStart) {
+                            let fraction = 1.0;
+                            let apply = false;
+                            const isEndMonth = (year === end.getUTCFullYear() && month === end.getUTCMonth());
+                            
+                            if (method === CalculationMethod.MONTHLY) {
+                                if (!isEndMonth || includeEndMonth) apply = true;
+                            } else {
+                                apply = true;
+                                const diffDays = Math.ceil((effEnd.getTime() - effStart.getTime()) / 86400000);
+                                fraction = diffDays / getDaysInMonth(year, month);
+                            }
+                            if (apply) {
+                                const factor = Math.pow(1 + (rate / 100), fraction);
+                                currentValue *= factor;
+                                const pointDate = `${year}-${String(month + 1).padStart(2,'0')}-01`;
+                                if (pointDate !== startDateStr) {
+                                    history.push({ date: pointDate, value: currentValue, rate: (factor - 1) * 100 });
+                                }
+                            }
+                        }
+                    }
+                    cursor = new Date(Date.UTC(year, month + 1, 1));
+                }
+            }
+
+            const lastPoint = history[history.length - 1];
+            if (lastPoint.date !== endDateStr) {
+                history.push({ date: endDateStr, value: currentValue, rate: 0 });
+            } else {
+                lastPoint.value = currentValue;
+            }
+
+            return { initialValue, finalValue: currentValue, correctionAmount: currentValue - initialValue, percentageIncrease: (currentValue / initialValue - 1) * 100, startDate: start, endDate: end, startDateStr, endDateStr, indexUsed: indexType, history };
+        };
+
+        const DateInput = ({ label, value, onChange, max }) => {
+            const [textVal, setTextVal] = useState(value ? value.split('-').reverse().join('/') : '');
+            useEffect(() => { if (value) setTextVal(value.split('-').reverse().join('/')); }, [value]);
+            const handleTextChange = (e) => {
+                let v = e.target.value.replace(/\D/g, '');
+                if (v.length > 8) v = v.slice(0, 8);
+                if (v.length >= 5) v = v.slice(0, 2) + '/' + v.slice(2, 4) + '/' + v.slice(4);
+                else if (v.length >= 3) v = v.slice(0, 2) + '/' + v.slice(2);
+                setTextVal(v);
+                if (v.length === 10) {
+                    const [d, m, y] = v.split('/');
+                    if (parseInt(d)>0 && parseInt(d)<=31 && parseInt(m)>0 && parseInt(m)<=12 && y.length===4) {
+                        const dStr = `${y}-${m}-${d}`;
+                        if (max && dStr > max) return;
+                        onChange(dStr);
+                    }
+                }
+            };
+            const handlePickerChange = (e) => {
+                const val = e.target.value; 
+                if (val) { if (max && val > max) return; onChange(val); setTextVal(val.split('-').reverse().join('/')); }
+            };
+            return (
+                <div className="relative w-full">
+                    {label && <span className="text-[10px] sm:text-xs text-gray-400 mb-1 block">{label}</span>}
+                    <div className="relative flex items-center">
+                        <input type="text" inputMode="numeric" placeholder="DD/MM/AAAA" value={textVal} onChange={handleTextChange} maxLength={10} className="w-full bg-gray-50 border border-gray-200 text-gray-800 font-bold text-base sm:text-lg py-3 px-3 rounded-lg focus:outline-none focus:border-indigo-500 transition-colors z-10 relative bg-transparent" />
+                        <div className="absolute right-3 top-1/2 transform -translate-y-1/2 w-6 h-6 z-20">
+                            <span className="text-xl absolute inset-0 flex items-center justify-center pointer-events-none">📅</span>
+                            <input type="date" max={max} onChange={handlePickerChange} value={value} className="date-trigger absolute inset-0 opacity-0 cursor-pointer w-full h-full" />
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+
+        const ResultsDisplay = ({ result, onReset }) => {
+            const [ChartLib, setChartLib] = useState(null);
+
+            useEffect(() => {
+                const loadChart = () => {
+                    if (window.Recharts && window.Recharts.AreaChart) {
+                        setChartLib(window.Recharts);
+                    } else {
+                        setTimeout(loadChart, 100); 
+                    }
+                };
+                loadChart();
+            }, []);
+
+            const formatBRL = (val) => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(val);
+            const formatPercent = (val) => new Intl.NumberFormat('pt-BR', { style: 'decimal', minimumFractionDigits: 6, maximumFractionDigits: 6 }).format(val) + '%';
+            const formatPercent2 = (val) => new Intl.NumberFormat('pt-BR', { style: 'decimal', minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(val) + '%';
+            const formatDate = (dateStr) => { if(!dateStr) return ''; const [y,m,d] = dateStr.includes('/') ? dateStr.split('/') : dateStr.split('-'); return `${d}/${m}/${y}`; };
+            
+            // Renderização Comparação
+            if (result.indexUsed === IndexType.COMPARISON && result.comparisonResult) {
+                const { comparisonResult } = result;
+                return (
+                    <div className="w-full max-w-xl mx-auto space-y-4 sm:space-y-6 animate-fade-in">
+                        <div className="text-center">
+                            <span className="bg-indigo-100 text-indigo-800 text-xs font-bold px-3 py-1 rounded-full uppercase">Comparativo</span>
+                            <p className="mt-2 text-xs text-gray-500">Média mensal dos últimos 12 meses<br/>IPCA: {formatPercent2(comparisonResult.lastIpcaRate)} | Selic: {formatPercent2(comparisonResult.lastSelicRate)}</p>
+                        </div>
+                        <div className="grid grid-cols-1 gap-4">
+                            <div className="bg-white p-4 rounded-xl shadow-sm border border-gray-200">
+                                <p className="text-xs font-extrabold text-gray-500 uppercase tracking-wider mb-1">Pagamento à Vista</p>
+                                <p className="text-2xl font-bold text-gray-900">{formatBRL(comparisonResult.cashValue)}</p>
+                                <p className="text-[10px] text-gray-400 mt-1">Valor para pagamento imediato</p>
+                            </div>
+                            <div className="bg-white p-4 rounded-xl shadow-sm border border-gray-200">
+                                <p className="text-xs font-extrabold text-gray-500 uppercase tracking-wider mb-1">Valor Presente (IPCA)</p>
+                                <p className="text-2xl font-bold text-gray-900">{formatBRL(comparisonResult.pvIpca)}</p>
+                                <p className="text-[10px] text-gray-400 mt-1">Custo real considerando a inflação média</p>
+                            </div>
+                            <div className="bg-white p-4 rounded-xl shadow-sm border border-gray-200">
+                                <p className="text-xs font-extrabold text-gray-500 uppercase tracking-wider mb-1">Valor Presente (Selic)</p>
+                                <p className="text-2xl font-bold text-gray-900">{formatBRL(comparisonResult.pvSelic)}</p>
+                                <p className="text-[10px] text-gray-400 mt-1">Custo real se aplicado na Selic média</p>
+                            </div>
+                            <div className="bg-emerald-50 p-6 rounded-xl shadow-md border border-emerald-100 text-center">
+                                <p className="text-xs font-extrabold text-emerald-600 uppercase tracking-wider mb-2">Melhor Opção (Menor Custo)</p>
+                                <p className="text-3xl font-bold text-emerald-700">{formatBRL(comparisonResult.bestValue)}</p>
+                                <p className="text-sm font-medium text-emerald-800 mt-2">{comparisonResult.bestOption}</p>
+                            </div>
+                        </div>
+
+                        <button onClick={onReset} className="w-full py-3 sm:py-4 rounded-xl border-2 border-indigo-100 text-indigo-600 font-bold text-base sm:text-lg hover:bg-indigo-50 transition-colors shadow-sm">
+                            Calcular Novamente
+                        </button>
+
+                        {/* QUADRO EXPLICATIVO */}
+                        <div className="bg-gray-100 p-4 rounded-lg border border-gray-200 text-[10px] sm:text-xs text-gray-600 mt-4">
+                            <p className="font-bold mb-2 uppercase text-gray-700">Critérios de Cálculo</p>
+                            <ul className="list-disc pl-4 space-y-1">
+                                <li><strong>Projeção de Taxas:</strong> Utilizamos a média mensal do IPCA e da Selic dos últimos 12 meses como base para projeção futura.</li>
+                                <li><strong>Fluxo de Pagamento:</strong> Considera-se que a primeira parcela é paga no ato da compra (entrada à vista), sem incidência de juros/desconto. As demais parcelas são descontadas mensalmente.</li>
+                                <li><strong>Metodologia:</strong> O cálculo traz todas as parcelas futuras para o "valor de hoje" (Valor Presente Líquido - VPL), permitindo a comparação justa com o preço à vista.</li>
+                            </ul>
+                        </div>
+                    </div>
+                );
+            }
+
+            // Renderização Padrão
+            const hasCurrencyConversion = result.startDate.getUTCFullYear() < 1994 || (result.startDate.getUTCFullYear() === 1994 && result.startDate.getUTCMonth() < 6);
+            const today = new Date().toISOString().split('T')[0];
+            const isFutureDate = result.endDateStr > today;
+            const VALUE_CLASS = "text-2xl sm:text-4xl font-bold whitespace-nowrap";
+
+            return (
+                <div className="w-full max-w-xl mx-auto space-y-4 sm:space-y-8 animate-fade-in">
+                    <div className="flex flex-col items-center">
+                        <div className="bg-white border border-gray-200 rounded-full px-4 py-2 sm:px-8 sm:py-3 shadow-sm flex items-center gap-2 sm:gap-4 text-sm sm:text-lg font-bold text-gray-700">
+                            <span>{formatDate(result.startDateStr)}</span><span className="text-gray-300 text-xs sm:text-base">➜</span><span>{formatDate(result.endDateStr)}</span>
+                        </div>
+                        {hasCurrencyConversion && <p className="mt-2 text-[10px] sm:text-xs text-amber-600 bg-amber-50 px-3 py-1 rounded-md text-center max-w-md">⚠️ Conversão de moeda aplicada.</p>}
+                        {isFutureDate && <p className="mt-2 text-[10px] sm:text-xs text-blue-600 bg-blue-50 px-3 py-1 rounded-md text-center max-w-md">ℹ️ Dados parciais (data futura).</p>}
+                    </div>
+
+                    <div className="flex flex-col gap-3 sm:gap-4">
+                        <div className="bg-white p-4 sm:p-6 rounded-xl sm:rounded-2xl shadow-sm border border-gray-100 flex flex-col justify-center items-center text-center">
+                            <p className="text-xs sm:text-sm font-extrabold text-gray-500 uppercase tracking-wider mb-1">Valor Original</p>
+                            <div className="w-full overflow-x-auto hide-scrollbar text-center px-2"><p className={`${VALUE_CLASS} text-gray-800`}>{formatBRL(result.initialValue)}</p></div>
+                        </div>
+                        <div className="bg-indigo-50 p-4 sm:p-6 rounded-xl sm:rounded-2xl shadow-sm border border-indigo-100 flex flex-col justify-center items-center text-center">
+                            <p className="text-xs sm:text-sm font-extrabold text-indigo-400 uppercase tracking-wider mb-1">Correção ({result.indexUsed})</p>
+                            <div className="w-full overflow-x-auto hide-scrollbar text-center px-2"><p className={`${VALUE_CLASS} ${result.percentageIncrease >= 0 ? 'text-indigo-600' : 'text-red-500'}`}>{result.percentageIncrease > 0 ? '+' : ''}{formatPercent(result.percentageIncrease)}</p></div>
+                        </div>
+                        <div className="bg-emerald-50 p-4 sm:p-6 rounded-xl sm:rounded-2xl shadow-lg border border-emerald-100 ring-1 ring-emerald-200 flex flex-col justify-center items-center text-center py-6 sm:py-8">
+                            <p className="text-xs sm:text-sm font-extrabold text-emerald-600 uppercase tracking-wider mb-2">Valor Final Corrigido</p>
+                            <div className="w-full overflow-x-auto hide-scrollbar text-center px-2"><p className={`${VALUE_CLASS} text-emerald-700 tracking-tight`}>{formatBRL(result.finalValue)}</p></div>
+                            <p className="text-[10px] sm:text-sm font-medium text-emerald-600 mt-2 bg-emerald-100 px-3 py-1 rounded-full whitespace-nowrap">Diferença: {formatBRL(result.finalValue - result.initialValue)}</p>
+                        </div>
+                    </div>
+
+                    <div className="bg-white p-4 sm:p-6 rounded-xl sm:rounded-2xl shadow-sm border border-gray-200">
+                         <h3 className="text-xs sm:text-sm font-bold text-gray-400 uppercase mb-4 sm:mb-6">Evolução no Tempo</h3>
+                        <div className="h-48 sm:h-64 w-full relative">
+                            {ChartLib ? (
+                                <ChartLib.ResponsiveContainer width="100%" height="100%">
+                                    <ChartLib.AreaChart data={result.history}>
+                                        <defs><linearGradient id="colorValue" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="#10B981" stopOpacity={0.2}/><stop offset="95%" stopColor="#10B981" stopOpacity={0}/></linearGradient></defs>
+                                        <ChartLib.CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f3f4f6" />
+                                        <ChartLib.XAxis dataKey="date" tickFormatter={(v)=>v.split('-')[2]+'/'+v.split('-')[1]} tick={{fontSize:10}} axisLine={false} tickLine={false} minTickGap={30} />
+                                        <ChartLib.YAxis hide={true} domain={['auto','auto']} />
+                                        <ChartLib.Tooltip formatter={(v)=>[formatBRL(v),'Valor']} labelFormatter={(l)=>formatDate(l)} />
+                                        <ChartLib.Area type="monotone" dataKey="value" stroke="#10B981" strokeWidth={3} fill="url(#colorValue)" />
+                                    </ChartLib.AreaChart>
+                                </ChartLib.ResponsiveContainer>
+                            ) : (
+                                <div className="absolute inset-0 flex items-center justify-center text-gray-400 text-xs">
+                                    <span className="animate-pulse">Carregando gráfico...</span>
+                                </div>
+                            )}
+                        </div>
+                    </div>
+
+                    <button onClick={onReset} className="w-full py-3 sm:py-4 rounded-xl border-2 border-indigo-100 text-indigo-600 font-bold text-base sm:text-lg hover:bg-indigo-50 transition-colors shadow-sm">Calcular Novamente</button>
+                </div>
+            );
+        };
+
+        const App = () => {
+            const [indexType, setIndexType] = useState('');
+            const [startDate, setStartDate] = useState('');
+            const [endDate, setEndDate] = useState('');
+            const [maturityDate, setMaturityDate] = useState('');
+            const [amount, setAmount] = useState('');
+            const [purchaseDate, setPurchaseDate] = useState('');
+            const [cashValue, setCashValue] = useState('');
+            const [discountPercent, setDiscountPercent] = useState('');
+            const [installmentsCount, setInstallmentsCount] = useState('');
+            const [calcMethod, setCalcMethod] = useState(CalculationMethod.PRO_RATA);
+            const [includeEndMonth, setIncludeEndMonth] = useState(false);
+            const [loading, setLoading] = useState(false);
+            const [error, setError] = useState(null);
+            const [result, setResult] = useState(null);
+            const today = new Date().toISOString().split('T')[0];
+
+            const handleAmountChange = (e, setter) => {
+                let v = e.target.value.replace(/\D/g, "");
+                if (v === "") { setter(""); return; }
+                const numberValue = parseInt(v, 10) / 100;
+                setter(numberValue.toLocaleString('pt-BR', {minimumFractionDigits:2}));
+            };
+
+            const handleCashValueChange = (e) => { handleAmountChange(e, setCashValue); setDiscountPercent(""); };
+            const handleDiscountChange = (e) => {
+                let v = e.target.value.replace(',', '.');
+                if (isNaN(Number(v))) return;
+                setDiscountPercent(e.target.value);
+                setCashValue("");
+            };
+
+            const handleSubmit = async (e) => {
+                e.preventDefault(); setError(null); setLoading(true);
+                try {
+                    if (!indexType) throw new Error('Selecione um índice.');
+                    
+                    if (indexType === IndexType.COMPARISON) {
+                        if (!purchaseDate || purchaseDate.length !== 10) throw new Error('Data da compra inválida.');
+                        let valInstallment = 0;
+                        if (amount) valInstallment = parseFloat(amount.replace(/\./g, '').replace(',', '.'));
+                        if (valInstallment <= 0) throw new Error('Valor à prazo é obrigatório.');
+                        if (!installmentsCount || parseInt(installmentsCount) <= 1) throw new Error('Qtd. parcelas > 1.');
+                        let valCash = null, valDisc = null;
+                        if (cashValue) valCash = parseFloat(cashValue.replace(/\./g, '').replace(',', '.'));
+                        if (discountPercent) valDisc = parseFloat(discountPercent.replace(',', '.'));
+                        if (!valCash && !valDisc) throw new Error('Valor à Vista ou Desconto obrigatório.');
+                        const res = await calculatePurchaseComparison(purchaseDate, valCash, valDisc, valInstallment, parseInt(installmentsCount));
+                        setResult(res);
+                    } else {
+                        const val = parseFloat(amount.replace(/\./g,'').replace(',','.'));
+                        if (isNaN(val) || val <= 0) throw new Error('Valor inválido.');
+                        if (!startDate || startDate.length !== 10) throw new Error('Data inicial inválida.');
+                        if (!endDate || endDate.length !== 10) throw new Error('Data final inválida.');
+                        if (indexType === IndexType.TR && (!maturityDate || maturityDate.length !== 10)) throw new Error('Vencimento inválido.');
+                        const minDate = INDEX_START_DATES[indexType];
+                        if (startDate < minDate) throw new Error(`Data muito antiga. Início em ${minDate.split('-').reverse().join('/')}.`);
+                        const res = await calculateCorrection(val, startDate, endDate, indexType, calcMethod, includeEndMonth, maturityDate);
+                        setResult(res);
+                    }
+                } catch (err) { setError(err.message); } finally { setLoading(false); }
+            };
+
+            const getIndexLabel = () => {
+                if(indexType === IndexType.IPCA) return "IPCA (IBGE)";
+                if(indexType === IndexType.INPC) return "INPC (IBGE)";
+                if(indexType === IndexType.IGPM) return "IGP-M (FGV)";
+                if(indexType === IndexType.CDI) return "CDI (BC)";
+                if(indexType === IndexType.SELIC) return "SELIC (BC)";
+                if(indexType === IndexType.TR) return "TR (Taxa Ref.)";
+                if(indexType === IndexType.COMPARISON) return "Comparar: À Vista vs Parcelado";
+                return "";
+            };
+
+            return (
+                <div className="min-h-screen font-sans text-gray-900 py-6 px-3 sm:py-10 sm:px-4">
+                    <div className="max-w-xl mx-auto">
+                        <div className="text-center mb-6 sm:mb-8">
+                            <h1 className="text-xl sm:text-3xl font-extrabold text-gray-900">Correção de Valores</h1>
+                            {result && <h2 className="text-lg sm:text-2xl font-bold text-indigo-600 mt-1 sm:mt-2">{getIndexLabel()}</h2>}
+                        </div>
+                        {!result ? (
+                            <div className="bg-white rounded-xl sm:rounded-2xl shadow-xl border border-gray-100 p-4 sm:p-8 animate-fade-in-up">
+                                <form onSubmit={handleSubmit} className="space-y-4 sm:space-y-6">
+                                    <div>
+                                        <label className="text-xs font-bold text-gray-500 uppercase mb-1 sm:mb-2 block">1. Índice</label>
+                                        <select value={indexType} onChange={(e)=>setIndexType(e.target.value)} className="w-full bg-gray-50 border border-gray-200 text-base sm:text-lg font-bold p-3 sm:p-4 rounded-lg focus:outline-none focus:border-indigo-500 transition-colors">
+                                            <option value="" disabled>Escolha o Índice</option>
+                                            <option value={IndexType.IPCA}>IPCA (IBGE)</option>
+                                            <option value={IndexType.INPC}>INPC (IBGE)</option>
+                                            <option value={IndexType.IGPM}>IGP-M (FGV)</option>
+                                            <option value={IndexType.CDI}>CDI (Banco Central)</option>
+                                            <option value={IndexType.SELIC}>SELIC (Banco Central)</option>
+                                            <option value={IndexType.TR}>TR (Taxa Referencial)</option>
+                                            <option value={IndexType.COMPARISON}>Comparar: À Vista vs Parcelado</option>
+                                        </select>
+                                    </div>
+                                    
+                                    {indexType === IndexType.COMPARISON ? (
+                                        <div className="space-y-4 animate-fade-in">
+                                            <div><label className="text-xs font-bold text-gray-500 uppercase mb-1 block">Data da Compra</label><DateInput label="" value={purchaseDate} onChange={setPurchaseDate} max={today} /></div>
+                                            
+                                            {/* Pagamento à Vista */}
+                                            <div className="bg-blue-50 p-4 rounded-xl border border-blue-100">
+                                                <p className="text-xs font-bold text-blue-900 uppercase mb-3 text-center sm:text-left">Pagamento à Vista</p>
+                                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                                    <div>
+                                                        <label className="text-[10px] sm:text-xs text-gray-500 mb-1 block">Valor</label>
+                                                        <div className="relative">
+                                                            <span className="absolute left-3 top-3 text-sm font-bold text-gray-500">R$</span>
+                                                            <input type="text" value={cashValue} onChange={handleCashValueChange} disabled={!!discountPercent} className="w-full pl-9 bg-white border border-gray-200 font-bold py-2 px-2 rounded-lg disabled:bg-gray-100 disabled:text-gray-400"/>
+                                                        </div>
+                                                    </div>
+                                                    <div>
+                                                        <label className="text-[10px] sm:text-xs text-gray-500 mb-1 block">Percentual de Desconto</label>
+                                                        <div className="relative">
+                                                            <span className="absolute right-3 top-3 text-sm font-bold text-gray-500">%</span>
+                                                            <input type="text" inputMode="decimal" value={discountPercent} onChange={handleDiscountChange} disabled={!!cashValue} className="w-full pr-8 bg-white border border-gray-200 font-bold py-2 px-2 rounded-lg disabled:bg-gray-100 disabled:text-gray-400 text-center"/>
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                            </div>
+
+                                            {/* Pagamento a Prazo */}
+                                            <div className="bg-orange-50 p-4 rounded-xl border border-orange-100">
+                                                <p className="text-xs font-bold text-orange-900 uppercase mb-3 text-center sm:text-left">Pagamento a Prazo</p>
+                                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                                    <div>
+                                                        <label className="text-[10px] sm:text-xs text-gray-500 mb-1 block">Valor Total</label>
+                                                        <div className="relative">
+                                                            <span className="absolute left-3 top-3 text-sm font-bold text-gray-500">R$</span>
+                                                            <input type="text" required value={amount} onChange={(e)=>handleAmountChange(e, setAmount)} className="w-full pl-9 bg-white border border-gray-200 font-bold py-2 px-2 rounded-lg"/>
+                                                        </div>
+                                                    </div>
+                                                    <div>
+                                                        <label className="text-[10px] sm:text-xs text-gray-500 mb-1 block">Qtde de Parcelas</label>
+                                                        <input type="number" required value={installmentsCount} onChange={(e)=>setInstallmentsCount(e.target.value)} className="w-full bg-white border border-gray-200 font-bold py-2 px-2 rounded-lg text-center"/>
+                                                    </div>
+                                                </div>
+                                            </div>
+                                        </div>
+                                    ) : (
+                                        <>
+                                            <div>
+                                                <label className="text-xs font-bold text-gray-500 uppercase mb-1 sm:mb-2 block">2. Dados da Correção</label>
+                                                {indexType === IndexType.TR ? (
+                                                    <div className="grid grid-cols-1 gap-3">
+                                                        <DateInput label="Início Série" value={startDate} onChange={setStartDate} max={today} />
+                                                        <DateInput label="Vencimento" value={maturityDate} onChange={setMaturityDate} max={today} />
+                                                        <DateInput label="Pagamento" value={endDate} onChange={setEndDate} max={today} />
+                                                    </div>
+                                                ) : (
+                                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                                        <DateInput label="Início" value={startDate} onChange={setStartDate} max={today} />
+                                                        <DateInput label="Fim" value={endDate} onChange={setEndDate} max={today} />
+                                                    </div>
+                                                )}
+                                            </div>
+                                            {['IPCA', 'INPC', 'IGPM'].includes(indexType) && (
+                                                <div className="bg-indigo-50 p-3 sm:p-4 rounded-lg border border-indigo-100 animate-fade-in space-y-2"><p className="text-xs font-semibold text-indigo-900 uppercase">Opções</p><div className="flex gap-4"><label className="flex items-center"><input type="radio" checked={calcMethod===CalculationMethod.PRO_RATA} onChange={()=>setCalcMethod(CalculationMethod.PRO_RATA)} className="mr-2"/><span className="text-xs font-medium">Pro Rata</span></label><label className="flex items-center"><input type="radio" checked={calcMethod===CalculationMethod.MONTHLY} onChange={()=>setCalcMethod(CalculationMethod.MONTHLY)} className="mr-2"/><span className="text-xs font-medium">Mensal</span></label></div>{calcMethod===CalculationMethod.MONTHLY && <label className="flex items-center ml-2"><input type="checkbox" checked={includeEndMonth} onChange={(e)=>setIncludeEndMonth(e.target.checked)} className="mr-2"/><span className="text-xs text-indigo-800">Incluir mês final?</span></label>}</div>
+                                            )}
+                                            <div><label className="text-xs font-bold text-gray-500 uppercase mb-1 sm:mb-2 block">3. Valor</label><div className="relative"><span className="absolute left-3 top-3 text-base sm:left-4 sm:top-3.5 sm:text-lg font-bold text-gray-500">R$</span><input type="text" inputMode="numeric" placeholder="0,00" required value={amount} onChange={(e)=>handleAmountChange(e, setAmount)} className="w-full pl-10 sm:pl-12 bg-gray-50 border border-gray-200 text-lg sm:text-xl font-bold p-3 sm:p-4 rounded-lg focus:outline-none focus:border-indigo-500 transition-colors"/></div></div>
+                                        </>
+                                    )}
+
+                                    {error && <div className="bg-red-50 text-red-700 p-3 sm:p-4 rounded-xl text-xs sm:text-sm border border-red-100 animate-shake">⚠️ {error}</div>}
+                                    <button type="submit" disabled={loading} className="w-full py-3 sm:py-4 rounded-xl font-bold text-base sm:text-lg text-white bg-indigo-600 hover:bg-indigo-700 shadow-lg disabled:bg-gray-400 transition-transform active:scale-95">{loading ? 'Calculando...' : 'CALCULAR'}</button>
+                                </form>
+                            </div>
+                        ) : <ResultsDisplay result={result} onReset={()=>{setResult(null);setError(null);}} />}
+                    </div>
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
