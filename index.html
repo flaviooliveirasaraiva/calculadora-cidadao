@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Correção e Comparação de Valores</title>
+    <title>Cálculo Financeiro</title>
     
     <!-- 1. Estilos -->
     <script src="https://cdn.tailwindcss.com"></script>
@@ -244,7 +244,6 @@
                 const fetchStart = new Date(start); 
                 fetchStart.setDate(fetchStart.getDate() - 10);
                 
-                // Para TR, garantimos buscar dados até DEPOIS da data final para garantir o fechamento
                 const fetchEnd = new Date(end);
                 fetchEnd.setDate(fetchEnd.getDate() + 5);
 
@@ -255,19 +254,7 @@
 
                 for (const item of data) {
                     const itemDate = toUTC(item.data.split('/').reverse().join('-')); 
-                    
-                    // LÓGICA DE CORREÇÃO:
-                    // TR/CDI/SELIC: Acumulam diariamente.
-                    // Ajuste: Inclusão do dia final se for TR (tentativa de bater com BC)
-                    // Padrão: itemDate >= start && itemDate < end
-                    
-                    let shouldApply = false;
-                    if (indexType === IndexType.TR) {
-                         // TR tentativa inclusiva
-                         shouldApply = itemDate >= start && itemDate <= end;
-                    } else {
-                         shouldApply = itemDate >= start && itemDate < end;
-                    }
+                    const shouldApply = itemDate >= start && itemDate < end;
 
                     if (shouldApply) {
                         for (const evt of CURRENCY_EVENTS) { if (isSameDate(itemDate, toUTC(evt.date))) currentValue = currentValue / evt.factor; }
@@ -290,52 +277,87 @@
                     }
                 }
             } else if (indexType === IndexType.TR) {
-                // TR: Usar Calculadora do Cidadão do BCB via API local
-                try {
-                    const apiUrl = '/calcular';
+                // TR: Lógica mensal com pro-rata
+                // Buscar TR sempre do 1º dia do mês SEGUINTE
+                // Primeiro mês: pro-rata INCLUINDO dia inicial
+                // Meses intermediários: TR integral
+                // Último mês: pro-rata EXCLUINDO dia 1º
+                
+                const startYear = start.getUTCFullYear();
+                const startMonth = start.getUTCMonth();
+                const startDay = start.getUTCDate();
+                const endYear = end.getUTCFullYear();
+                const endMonth = end.getUTCMonth();
+                const endDay = end.getUTCDate();
+                
+                // Buscar dados da TR (série 7811) do mês anterior ao início até 2 meses após o fim
+                const fetchStart = new Date(Date.UTC(startYear, startMonth - 1, 1));
+                const fetchEnd = new Date(Date.UTC(endYear, endMonth + 2, 1));
+                const data = await fetchSeries(SERIES[IndexType.TR], fetchStart, fetchEnd);
+                
+                if (!Array.isArray(data)) throw new Error("Erro ao buscar TR.");
+                
+                // Criar mapa de TR por data (1º dia do mês)
+                const trMap = new Map();
+                data.forEach(d => {
+                    const parts = d.data.split('/');
+                    const dateKey = `${parts[2]}-${parts[1]}-${parts[0]}`; // YYYY-MM-DD
+                    trMap.set(dateKey, parseBCBValue(d.valor));
+                });
+                
+                // Iterar pelos meses
+                let currentMonth = new Date(Date.UTC(startYear, startMonth, 1));
+                const endMonthDate = new Date(Date.UTC(endYear, endMonth, 1));
+                
+                while (currentMonth <= endMonthDate) {
+                    const year = currentMonth.getUTCFullYear();
+                    const month = currentMonth.getUTCMonth();
+                    const daysInMonth = getDaysInMonth(year, month);
                     
-                    // startDateStr e endDateStr já estão em formato YYYY-MM-DD
-                    // Converter para DD/MM/YYYY
-                    const formatToBR = (isoDate) => {
-                        const [y, m, d] = isoDate.split('-');
-                        return `${d}/${m}/${y}`;
-                    };
+                    // Buscar TR do 1º dia do mês ATUAL
+                    const currentMonthDate = new Date(Date.UTC(year, month, 1));
+                    const trDateKey = `${currentMonthDate.getUTCFullYear()}-${String(currentMonthDate.getUTCMonth() + 1).padStart(2, '0')}-01`;
+                    const trRate = trMap.get(trDateKey) || 0;
                     
-                    const response = await fetch(apiUrl, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            indice: 'TR',
-                            data_inicial: formatToBR(startDateStr),
-                            data_final: formatToBR(maturityDateStr || endDateStr),
-                            valor: initialValue
-                        })
-                    });
+                    let daysToApply = daysInMonth;
+                    let isFirstMonth = (year === startYear && month === startMonth);
+                    let isLastMonth = (year === endYear && month === endMonth);
                     
-                    if (!response.ok) {
-                        const errorText = await response.text();
-                        throw new Error(`Erro na API de TR: ${errorText}`);
+                    if (isFirstMonth && isLastMonth) {
+                        // Período dentro de um único mês
+                        daysToApply = endDay - startDay + 1; // Incluindo dia inicial, incluindo dia final
+                    } else if (isFirstMonth) {
+                        // Primeiro mês: do dia inicial até o fim do mês (INCLUINDO dia inicial)
+                        daysToApply = daysInMonth - startDay + 1;
+                    } else if (isLastMonth) {
+                        // Último mês: do dia 2 até o dia final (EXCLUINDO dia 1º)
+                        daysToApply = endDay - 1;
+                    }
+                    // Senão: mês completo (daysToApply = daysInMonth)
+                    
+                    // Aplicar pro-rata
+                    const proRata = daysToApply / daysInMonth;
+                    const effectiveRate = trRate * proRata;
+                    const factor = 1 + (effectiveRate / 100);
+                    
+                    currentValue = currentValue * factor;
+                    
+                    // Adicionar ao histórico (fim do mês ou dia final)
+                    let historyDate;
+                    if (isLastMonth) {
+                        historyDate = endDateStr;
+                    } else {
+                        historyDate = `${year}-${String(month + 1).padStart(2, '0')}-${String(daysInMonth).padStart(2, '0')}`;
                     }
                     
-                    const trResult = await response.json();
-                    
-                    if (!trResult.sucesso) {
-                        throw new Error(trResult.mensagem || 'Erro ao calcular TR');
-                    }
-                    
-                    currentValue = trResult.valor_corrigido;
-                    
-                    // Adicionar ponto final no histórico
                     history.push({ 
-                        date: endDateStr, 
+                        date: historyDate, 
                         value: currentValue, 
-                        rate: trResult.percentual
+                        rate: effectiveRate 
                     });
-                } catch (err) {
-                    if (err.message.includes('Failed to fetch') || err.message.includes('NetworkError')) {
-                        throw new Error('Não foi possível conectar à API de TR. Inicie o servidor Python: python api_tr.py');
-                    }
-                    throw err;
+                    
+                    // Próximo mês
+                    currentMonth = new Date(Date.UTC(year, month + 1, 1));
                 }
             } else {
                 // Índices Mensais
@@ -399,7 +421,7 @@
             return { initialValue, finalValue: currentValue, correctionAmount: currentValue - initialValue, percentageIncrease: (currentValue / initialValue - 1) * 100, startDate: start, endDate: end, startDateStr, endDateStr, indexUsed: indexType, history };
         };
 
-        const DateInput = ({ label, value, onChange, max }) => {
+        const DateInput = ({ label, value, onChange, max, onComplete }) => {
             const [textVal, setTextVal] = useState(value ? value.split('-').reverse().join('/') : '');
             useEffect(() => { if (value) setTextVal(value.split('-').reverse().join('/')); }, [value]);
             const handleTextChange = (e) => {
@@ -414,6 +436,7 @@
                         const dStr = `${y}-${m}-${d}`;
                         if (max && dStr > max) return;
                         onChange(dStr);
+                        if (onComplete) setTimeout(() => onComplete(), 100);
                     }
                 }
             };
@@ -527,6 +550,9 @@
                         <div className="bg-indigo-50 p-4 sm:p-6 rounded-xl sm:rounded-2xl shadow-sm border border-indigo-100 flex flex-col justify-center items-center text-center">
                             <p className="text-xs sm:text-sm font-extrabold text-indigo-400 uppercase tracking-wider mb-1">Correção ({result.indexUsed})</p>
                             <div className="w-full overflow-x-auto hide-scrollbar text-center px-2"><p className={`${VALUE_CLASS} ${result.percentageIncrease >= 0 ? 'text-indigo-600' : 'text-red-500'}`}>{result.percentageIncrease > 0 ? '+' : ''}{formatPercent(result.percentageIncrease)}</p></div>
+                            {result.cdiPercentage && result.cdiPercentage !== 100 && (
+                                <p className="text-[10px] sm:text-xs font-medium text-indigo-600 mt-2 bg-indigo-100 px-3 py-1 rounded-full">Cálculo realizado com {formatPercent2(result.cdiPercentage)} do CDI</p>
+                            )}
                         </div>
                         <div className="bg-emerald-50 p-4 sm:p-6 rounded-xl sm:rounded-2xl shadow-lg border border-emerald-100 ring-1 ring-emerald-200 flex flex-col justify-center items-center text-center py-6 sm:py-8">
                             <p className="text-xs sm:text-sm font-extrabold text-emerald-600 uppercase tracking-wider mb-2">Valor Final Corrigido</p>
@@ -535,27 +561,29 @@
                         </div>
                     </div>
 
-                    <div className="bg-white p-4 sm:p-6 rounded-xl sm:rounded-2xl shadow-sm border border-gray-200">
-                         <h3 className="text-xs sm:text-sm font-bold text-gray-400 uppercase mb-4 sm:mb-6">Evolução no Tempo</h3>
-                        <div className="h-48 sm:h-64 w-full relative">
-                            {ChartLib ? (
-                                <ChartLib.ResponsiveContainer width="100%" height="100%">
-                                    <ChartLib.AreaChart data={result.history}>
-                                        <defs><linearGradient id="colorValue" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="#10B981" stopOpacity={0.2}/><stop offset="95%" stopColor="#10B981" stopOpacity={0}/></linearGradient></defs>
-                                        <ChartLib.CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f3f4f6" />
-                                        <ChartLib.XAxis dataKey="date" tickFormatter={(v)=>v.split('-')[2]+'/'+v.split('-')[1]} tick={{fontSize:10}} axisLine={false} tickLine={false} minTickGap={30} />
-                                        <ChartLib.YAxis hide={true} domain={['auto','auto']} />
-                                        <ChartLib.Tooltip formatter={(v)=>[formatBRL(v),'Valor']} labelFormatter={(l)=>formatDate(l)} />
-                                        <ChartLib.Area type="monotone" dataKey="value" stroke="#10B981" strokeWidth={3} fill="url(#colorValue)" />
-                                    </ChartLib.AreaChart>
-                                </ChartLib.ResponsiveContainer>
-                            ) : (
-                                <div className="absolute inset-0 flex items-center justify-center text-gray-400 text-xs">
-                                    <span className="animate-pulse">Carregando gráfico...</span>
-                                </div>
-                            )}
+                    {result.history && result.history.length > 1 && (
+                        <div className="bg-white p-4 sm:p-6 rounded-xl sm:rounded-2xl shadow-sm border border-gray-200">
+                             <h3 className="text-xs sm:text-sm font-bold text-gray-400 uppercase mb-4 sm:mb-6">Evolução no Tempo</h3>
+                            <div className="h-48 sm:h-64 w-full relative">
+                                {ChartLib ? (
+                                    <ChartLib.ResponsiveContainer width="100%" height="100%">
+                                        <ChartLib.AreaChart data={result.history}>
+                                            <defs><linearGradient id="colorValue" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="#10B981" stopOpacity={0.2}/><stop offset="95%" stopColor="#10B981" stopOpacity={0}/></linearGradient></defs>
+                                            <ChartLib.CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f3f4f6" />
+                                            <ChartLib.XAxis dataKey="date" tickFormatter={(v)=>v.split('-')[2]+'/'+v.split('-')[1]} tick={{fontSize:10}} axisLine={false} tickLine={false} minTickGap={30} />
+                                            <ChartLib.YAxis hide={true} domain={['auto','auto']} />
+                                            <ChartLib.Tooltip formatter={(v)=>[formatBRL(v),'Valor']} labelFormatter={(l)=>formatDate(l)} />
+                                            <ChartLib.Area type="monotone" dataKey="value" stroke="#10B981" strokeWidth={3} fill="url(#colorValue)" />
+                                        </ChartLib.AreaChart>
+                                    </ChartLib.ResponsiveContainer>
+                                ) : (
+                                    <div className="absolute inset-0 flex items-center justify-center text-gray-400 text-xs">
+                                        <span className="animate-pulse">Carregando gráfico...</span>
+                                    </div>
+                                )}
+                            </div>
                         </div>
-                    </div>
+                    )}
 
                     <button onClick={onReset} className="w-full py-3 sm:py-4 rounded-xl border-2 border-indigo-100 text-indigo-600 font-bold text-base sm:text-lg hover:bg-indigo-50 transition-colors shadow-sm">Calcular Novamente</button>
                 </div>
@@ -572,6 +600,7 @@
             const [cashValue, setCashValue] = useState('');
             const [discountPercent, setDiscountPercent] = useState('');
             const [installmentsCount, setInstallmentsCount] = useState('');
+            const [cdiPercentage, setCdiPercentage] = useState('100');
             const [calcMethod, setCalcMethod] = useState(CalculationMethod.PRO_RATA);
             const [includeEndMonth, setIncludeEndMonth] = useState(false);
             const [loading, setLoading] = useState(false);
@@ -616,10 +645,28 @@
                         if (isNaN(val) || val <= 0) throw new Error('Valor inválido.');
                         if (!startDate || startDate.length !== 10) throw new Error('Data inicial inválida.');
                         if (!endDate || endDate.length !== 10) throw new Error('Data final inválida.');
-                        if (indexType === IndexType.TR && (!maturityDate || maturityDate.length !== 10)) throw new Error('Vencimento inválido.');
                         const minDate = INDEX_START_DATES[indexType];
                         if (startDate < minDate) throw new Error(`Data muito antiga. Início em ${minDate.split('-').reverse().join('/')}.`);
-                        const res = await calculateCorrection(val, startDate, endDate, indexType, calcMethod, includeEndMonth, maturityDate);
+                        
+                        // Forçar MONTHLY e includeEndMonth=true para IPCA/INPC/IGP-M
+                        const finalCalcMethod = ['IPCA', 'INPC', 'IGPM'].includes(indexType) ? CalculationMethod.MONTHLY : calcMethod;
+                        const finalIncludeEndMonth = ['IPCA', 'INPC', 'IGPM'].includes(indexType) ? true : includeEndMonth;
+                        
+                        const res = await calculateCorrection(val, startDate, endDate, indexType, finalCalcMethod, finalIncludeEndMonth, null);
+                        
+                        // Aplicar percentual do CDI se necessário
+                        if (indexType === IndexType.CDI && cdiPercentage) {
+                            const percentage = parseFloat(cdiPercentage.replace(',', '.'));
+                            if (!isNaN(percentage) && percentage > 0 && percentage !== 100) {
+                                const factor = res.finalValue / res.initialValue;
+                                const adjustedFactor = 1 + (factor - 1) * (percentage / 100);
+                                res.finalValue = res.initialValue * adjustedFactor;
+                                res.correctionAmount = res.finalValue - res.initialValue;
+                                res.percentageIncrease = (res.finalValue / res.initialValue - 1) * 100;
+                                res.cdiPercentage = percentage;
+                            }
+                        }
+                        
                         setResult(res);
                     }
                 } catch (err) { setError(err.message); } finally { setLoading(false); }
@@ -640,7 +687,7 @@
                 <div className="min-h-screen font-sans text-gray-900 py-6 px-3 sm:py-10 sm:px-4">
                     <div className="max-w-xl mx-auto">
                         <div className="text-center mb-6 sm:mb-8">
-                            <h1 className="text-xl sm:text-3xl font-extrabold text-gray-900">Correção de Valores</h1>
+                            <h1 className="text-xl sm:text-3xl font-extrabold text-gray-900">Cálculo Financeiro</h1>
                             {result && <h2 className="text-lg sm:text-2xl font-bold text-indigo-600 mt-1 sm:mt-2">{getIndexLabel()}</h2>}
                         </div>
                         {!result ? (
@@ -658,6 +705,16 @@
                                             <option value={IndexType.TR}>TR (Taxa Referencial)</option>
                                             <option value={IndexType.COMPARISON}>Comparar: À Vista vs Parcelado</option>
                                         </select>
+                                        {!indexType && (
+                                            <div className="bg-blue-50 border border-blue-100 rounded-xl p-6 mt-4 text-center">
+                                                <p className="text-sm text-blue-900 font-medium leading-relaxed mb-3">
+                                                    Este programa realiza cálculos financeiros utilizando índices do Banco Central do Brasil e de outras instituições públicas e privadas.
+                                                </p>
+                                                <p className="text-sm leading-relaxed">
+                                                    <span className="font-bold text-red-600">Escolha o índice desejado para começar.</span>
+                                                </p>
+                                            </div>
+                                        )}
                                     </div>
                                     
                                     {indexType === IndexType.COMPARISON ? (
@@ -671,7 +728,7 @@
                                                     <div>
                                                         <label className="text-[10px] sm:text-xs text-gray-500 mb-1 block">Valor</label>
                                                         <div className="relative">
-                                                            <span className="absolute left-3 top-3 text-sm font-bold text-gray-500">R$</span>
+                                                            <span className="absolute left-3 top-1/2 -translate-y-1/2 text-sm font-bold text-gray-500">R$</span>
                                                             <input type="text" value={cashValue} onChange={handleCashValueChange} disabled={!!discountPercent} className="w-full pl-9 bg-white border border-gray-200 font-bold py-2 px-2 rounded-lg disabled:bg-gray-100 disabled:text-gray-400"/>
                                                         </div>
                                                     </div>
@@ -692,26 +749,25 @@
                                                     <div>
                                                         <label className="text-[10px] sm:text-xs text-gray-500 mb-1 block">Valor Total</label>
                                                         <div className="relative">
-                                                            <span className="absolute left-3 top-3 text-sm font-bold text-gray-500">R$</span>
+                                                            <span className="absolute left-3 top-1/2 -translate-y-1/2 text-sm font-bold text-gray-500">R$</span>
                                                             <input type="text" required value={amount} onChange={(e)=>handleAmountChange(e, setAmount)} className="w-full pl-9 bg-white border border-gray-200 font-bold py-2 px-2 rounded-lg"/>
                                                         </div>
                                                     </div>
                                                     <div>
                                                         <label className="text-[10px] sm:text-xs text-gray-500 mb-1 block">Qtde de Parcelas</label>
-                                                        <input type="number" required value={installmentsCount} onChange={(e)=>setInstallmentsCount(e.target.value)} className="w-full bg-white border border-gray-200 font-bold py-2 px-2 rounded-lg text-center"/>
+                                                        <input type="text" inputMode="numeric" required value={installmentsCount} onChange={(e)=>{const val = e.target.value.replace(/[^0-9]/g, ''); setInstallmentsCount(val);}} className="w-full bg-white border border-gray-200 font-bold py-2 px-2 rounded-lg text-center"/>
                                                     </div>
                                                 </div>
                                             </div>
                                         </div>
-                                    ) : (
+                                    ) : indexType ? (
                                         <>
                                             <div>
-                                                <label className="text-xs font-bold text-gray-500 uppercase mb-1 sm:mb-2 block">2. Dados da Correção</label>
+                                                <label className="text-xs font-bold text-gray-500 uppercase mb-1 sm:mb-2 block">2. INTERVALO DE CÁLCULO</label>
                                                 {indexType === IndexType.TR ? (
-                                                    <div className="grid grid-cols-1 gap-3">
-                                                        <DateInput label="Início Série" value={startDate} onChange={setStartDate} max={today} />
-                                                        <DateInput label="Vencimento" value={maturityDate} onChange={setMaturityDate} max={today} />
-                                                        <DateInput label="Pagamento" value={endDate} onChange={setEndDate} max={today} />
+                                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                                        <DateInput label="Início" value={startDate} onChange={setStartDate} max={today} />
+                                                        <DateInput label="Fim" value={endDate} onChange={setEndDate} max={today} />
                                                     </div>
                                                 ) : (
                                                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -720,15 +776,46 @@
                                                     </div>
                                                 )}
                                             </div>
-                                            {['IPCA', 'INPC', 'IGPM'].includes(indexType) && (
-                                                <div className="bg-indigo-50 p-3 sm:p-4 rounded-lg border border-indigo-100 animate-fade-in space-y-2"><p className="text-xs font-semibold text-indigo-900 uppercase">Opções</p><div className="flex gap-4"><label className="flex items-center"><input type="radio" checked={calcMethod===CalculationMethod.PRO_RATA} onChange={()=>setCalcMethod(CalculationMethod.PRO_RATA)} className="mr-2"/><span className="text-xs font-medium">Pro Rata</span></label><label className="flex items-center"><input type="radio" checked={calcMethod===CalculationMethod.MONTHLY} onChange={()=>setCalcMethod(CalculationMethod.MONTHLY)} className="mr-2"/><span className="text-xs font-medium">Mensal</span></label></div>{calcMethod===CalculationMethod.MONTHLY && <label className="flex items-center ml-2"><input type="checkbox" checked={includeEndMonth} onChange={(e)=>setIncludeEndMonth(e.target.checked)} className="mr-2"/><span className="text-xs text-indigo-800">Incluir mês final?</span></label>}</div>
+
+                                            {indexType === IndexType.CDI ? (
+                                                <div>
+                                                    <label className="text-xs font-bold text-gray-500 uppercase mb-1 sm:mb-2 block">3. Percentual e Valor</label>
+                                                    <div className="grid grid-cols-5 gap-3">
+                                                        <div className="col-span-2">
+                                                            <label className="text-[10px] text-gray-500 mb-1 block">Percentual do CDI</label>
+                                                            <div className="relative">
+                                                                <input 
+                                                                    type="text" 
+                                                                    inputMode="numeric" 
+                                                                    placeholder="100" 
+                                                                    value={cdiPercentage} 
+                                                                    onChange={(e) => {
+                                                                        const val = e.target.value.replace(/[^0-9,]/g, '');
+                                                                        setCdiPercentage(val);
+                                                                    }} 
+                                                                    className="w-full pr-8 bg-gray-50 border border-gray-200 text-lg sm:text-xl font-bold p-3 sm:p-4 rounded-lg focus:outline-none focus:border-indigo-500 transition-colors text-center placeholder:text-gray-400"
+                                                                />
+                                                                <span className="absolute right-2 top-3 sm:top-3.5 text-base sm:text-lg font-bold text-gray-500">%</span>
+                                                            </div>
+                                                        </div>
+                                                        <div className="col-span-3">
+                                                            <label className="text-[10px] text-gray-500 mb-1 block">Valor</label>
+                                                            <div className="relative">
+                                                                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-base sm:text-lg font-bold text-gray-500">R$</span>
+                                                                <input type="text" inputMode="numeric" placeholder="0,00" required value={amount} onChange={(e)=>handleAmountChange(e, setAmount)} className="w-full pl-10 sm:pl-11 bg-gray-50 border border-gray-200 text-lg sm:text-xl font-bold p-3 sm:p-4 rounded-lg focus:outline-none focus:border-indigo-500 transition-colors"/>
+                                                            </div>
+                                                        </div>
+                                                    </div>
+
+                                                </div>
+                                            ) : (
+                                                <div><label className="text-xs font-bold text-gray-500 uppercase mb-1 sm:mb-2 block">3. Valor</label><div className="relative"><span className="absolute left-3 top-1/2 -translate-y-1/2 text-base sm:text-lg font-bold text-gray-500">R$</span><input type="text" inputMode="numeric" placeholder="0,00" required value={amount} onChange={(e)=>handleAmountChange(e, setAmount)} className="w-full pl-10 sm:pl-11 bg-gray-50 border border-gray-200 text-lg sm:text-xl font-bold p-3 sm:p-4 rounded-lg focus:outline-none focus:border-indigo-500 transition-colors"/></div></div>
                                             )}
-                                            <div><label className="text-xs font-bold text-gray-500 uppercase mb-1 sm:mb-2 block">3. Valor</label><div className="relative"><span className="absolute left-3 top-3 text-base sm:left-4 sm:top-3.5 sm:text-lg font-bold text-gray-500">R$</span><input type="text" inputMode="numeric" placeholder="0,00" required value={amount} onChange={(e)=>handleAmountChange(e, setAmount)} className="w-full pl-10 sm:pl-12 bg-gray-50 border border-gray-200 text-lg sm:text-xl font-bold p-3 sm:p-4 rounded-lg focus:outline-none focus:border-indigo-500 transition-colors"/></div></div>
                                         </>
-                                    )}
+                                    ) : null}
 
                                     {error && <div className="bg-red-50 text-red-700 p-3 sm:p-4 rounded-xl text-xs sm:text-sm border border-red-100 animate-shake">⚠️ {error}</div>}
-                                    <button type="submit" disabled={loading} className="w-full py-3 sm:py-4 rounded-xl font-bold text-base sm:text-lg text-white bg-indigo-600 hover:bg-indigo-700 shadow-lg disabled:bg-gray-400 transition-transform active:scale-95">{loading ? 'Calculando...' : 'CALCULAR'}</button>
+                                    {indexType && <button type="submit" disabled={loading} className="w-full py-3 sm:py-4 rounded-xl font-bold text-base sm:text-lg text-white bg-indigo-600 hover:bg-indigo-700 shadow-lg disabled:bg-gray-400 transition-transform active:scale-95">{loading ? 'Calculando...' : 'CALCULAR'}</button>}
                                 </form>
                             </div>
                         ) : <ResultsDisplay result={result} onReset={()=>{setResult(null);setError(null);}} />}
